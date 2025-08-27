@@ -75,23 +75,29 @@ class LoggerService
         $correlationId = $this->getCorrelationId();
         
         try {
-            // Add request context to metadata if available
-            if (request()) {
-                $metadata = array_merge($metadata, [
-                    'request_id' => $correlationId,
-                    'user_agent' => request()->userAgent(),
-                    'ip' => request()->ip(),
-                    'url' => request()->fullUrl() ?? 'N/A',
-                    'method' => request()->method() ?? 'N/A'
-                ]);
-            }
+            // Build standardized log structure
+            $logData = [
+                'timestamp' => now()->toISOString(),
+                'level' => strtoupper($level),
+                'service' => $service,
+                'event' => $metadata['event'] ?? 'GeneralEvent',
+                'userId' => $metadata['userId'] ?? auth()->id() ?? 'anonymous',
+                'ipAddress' => request() ? request()->ip() : ($metadata['ipAddress'] ?? 'unknown'),
+                'description' => $message,
+                'correlationId' => $correlationId,
+                'metadata' => [
+                    'browser' => $this->getBrowserInfo(),
+                    'os' => $this->getOSInfo(),
+                    'location' => $metadata['location'] ?? 'unknown',
+                    'details' => array_merge($this->getRequestDetails(), $metadata['details'] ?? [])
+                ]
+            ];
 
             // Send to RabbitMQ
-            $this->rabbitMQService->publishLog($level, $message, $service, $metadata, $correlationId);
+            $this->rabbitMQService->publishLog($level, $message, $service, $logData, $correlationId);
             
             // Also log locally for backup
-            Log::{$level}($message, array_merge($metadata, [
-                'correlation_id' => $correlationId,
+            Log::{$level}($message, array_merge($logData, [
                 'sent_to_rabbitmq' => true
             ]));
             
@@ -100,11 +106,11 @@ class LoggerService
         } catch (\Exception $e) {
             // Fallback to local logging only if RabbitMQ fails
             Log::error('Failed to send log to RabbitMQ: ' . $e->getMessage());
-            Log::{$level}($message, array_merge($metadata, [
+            Log::{$level}($message, [
                 'correlation_id' => $correlationId,
                 'sent_to_rabbitmq' => false,
                 'fallback' => true
-            ]));
+            ]);
             return $correlationId;
         }
     }
@@ -116,29 +122,41 @@ class LoggerService
     {
         $correlationId = $this->getCorrelationId();
         
-        $requestData = [
-            'type' => 'http_request',
-            'method' => $request->method(),
-            'url' => $request->fullUrl(),
-            'path' => $request->getPathInfo(),
-            'ip' => $request->ip(),
-            'user_agent' => $request->userAgent(),
-            'headers' => $this->filterHeaders($request->headers->all()),
-            'query_params' => $request->query(),
-            'body_size' => strlen($request->getContent()),
+        // Build standardized log structure for HTTP requests
+        $logData = [
+            'timestamp' => now()->toISOString(),
+            'level' => 'INFO',
             'service' => $service,
-            'has_files' => $request->hasFile('*'),
-            'is_json' => $request->isJson(),
-            'content_type' => $request->header('Content-Type'),
-            'accept' => $request->header('Accept')
+            'event' => 'HttpRequest',
+            'userId' => auth()->id() ?? 'anonymous',
+            'ipAddress' => $request->ip(),
+            'description' => "HTTP Request: {$request->method()} {$request->getPathInfo()}",
+            'correlationId' => $correlationId,
+            'metadata' => [
+                'browser' => $this->getBrowserInfo(),
+                'os' => $this->getOSInfo(),
+                'location' => 'unknown', // Can be enhanced with GeoIP
+                'details' => [
+                    'method' => $request->method(),
+                    'url' => $request->fullUrl(),
+                    'path' => $request->getPathInfo(),
+                    'headers' => $this->filterHeaders($request->headers->all()),
+                    'queryParams' => $request->query(),
+                    'bodySize' => strlen($request->getContent()),
+                    'hasFiles' => $this->hasAnyFiles($request),
+                    'isJson' => $request->isJson(),
+                    'contentType' => $request->header('Content-Type'),
+                    'accept' => $request->header('Accept')
+                ]
+            ]
         ];
 
         try {
             // Send to RabbitMQ
-            $this->rabbitMQService->publishRequestLog($requestData, $correlationId);
+            $this->rabbitMQService->publishRequestLog($logData, $correlationId);
             
             // Also log locally
-            Log::info("HTTP Request: {$request->method()} {$request->getPathInfo()}", [
+            Log::info($logData['description'], [
                 'correlation_id' => $correlationId,
                 'ip' => $request->ip(),
                 'user_agent' => $request->userAgent(),
@@ -147,7 +165,7 @@ class LoggerService
 
         } catch (\Exception $e) {
             Log::error('Failed to log request to RabbitMQ: ' . $e->getMessage());
-            Log::info("HTTP Request: {$request->method()} {$request->getPathInfo()}", [
+            Log::info($logData['description'], [
                 'correlation_id' => $correlationId,
                 'ip' => $request->ip(),
                 'sent_to_rabbitmq' => false,
@@ -167,36 +185,50 @@ class LoggerService
         
         $statusCode = is_object($response) ? $response->getStatusCode() : 200;
         $contentLength = is_object($response) ? strlen($response->getContent()) : 0;
+        $level = $statusCode >= 500 ? 'ERROR' : ($statusCode >= 400 ? 'WARN' : 'INFO');
         
-        $responseData = [
-            'type' => 'http_response',
-            'status_code' => $statusCode,
-            'status_text' => $this->getStatusText($statusCode),
-            'content_length' => $contentLength,
-            'duration_ms' => $duration ? round($duration * 1000, 2) : null,
+        // Build standardized log structure for HTTP responses
+        $logData = [
+            'timestamp' => now()->toISOString(),
+            'level' => $level,
             'service' => $service,
-            'headers' => is_object($response) ? $this->filterHeaders($response->headers->all()) : [],
-            'content_type' => is_object($response) ? $response->headers->get('Content-Type') : 'unknown'
+            'event' => 'HttpResponse',
+            'userId' => auth()->id() ?? 'anonymous',
+            'ipAddress' => request() ? request()->ip() : 'unknown',
+            'description' => "HTTP Response: {$statusCode} - {$this->getStatusText($statusCode)}",
+            'correlationId' => $correlationId,
+            'metadata' => [
+                'browser' => $this->getBrowserInfo(),
+                'os' => $this->getOSInfo(),
+                'location' => 'unknown',
+                'details' => [
+                    'statusCode' => $statusCode,
+                    'statusText' => $this->getStatusText($statusCode),
+                    'contentLength' => $contentLength,
+                    'durationMs' => $duration ? round($duration * 1000, 2) : null,
+                    'headers' => is_object($response) ? $this->filterHeaders($response->headers->all()) : [],
+                    'contentType' => is_object($response) ? $response->headers->get('Content-Type') : 'unknown'
+                ]
+            ]
         ];
 
-        $level = $statusCode >= 400 ? 'error' : 'info';
-        $message = "HTTP Response: {$statusCode} - {$this->getStatusText($statusCode)}";
+        $logLevel = strtolower($level);
 
         try {
             // Send to RabbitMQ
-            $this->rabbitMQService->publishLog($level, $message, $service, $responseData, $correlationId);
+            $this->rabbitMQService->publishLog($logLevel, $logData['description'], $service, $logData, $correlationId);
             
             // Also log locally
-            Log::{$level}($message, [
+            Log::{$logLevel}($logData['description'], [
                 'correlation_id' => $correlationId,
                 'status_code' => $statusCode,
-                'duration_ms' => $responseData['duration_ms'],
+                'duration_ms' => $logData['metadata']['details']['durationMs'],
                 'sent_to_rabbitmq' => true
             ]);
 
         } catch (\Exception $e) {
             Log::error('Failed to log response to RabbitMQ: ' . $e->getMessage());
-            Log::{$level}($message, [
+            Log::{$logLevel}($logData['description'], [
                 'correlation_id' => $correlationId,
                 'status_code' => $statusCode,
                 'sent_to_rabbitmq' => false,
@@ -214,35 +246,51 @@ class LoggerService
     {
         $correlationId = $this->getCorrelationId();
         
-        $auditData = array_merge($metadata, [
-            'type' => 'audit',
-            'action' => $action,
+        // Build standardized log structure for audit events
+        $logData = [
             'timestamp' => now()->toISOString(),
-            'user_id' => auth()->id() ?? 'anonymous',
-            'session_id' => session()->getId() ?? 'N/A',
-            'ip' => request()->ip() ?? 'unknown',
-            'user_agent' => request()->userAgent() ?? 'unknown'
-        ]);
-
-        $message = "Audit: {$action}";
+            'level' => 'INFO',
+            'service' => $service,
+            'event' => $metadata['event'] ?? 'AuditEvent',
+            'userId' => $metadata['userId'] ?? auth()->id() ?? 'anonymous',
+            'ipAddress' => request() ? request()->ip() : ($metadata['ipAddress'] ?? 'unknown'),
+            'description' => $metadata['description'] ?? "Audit: {$action}",
+            'correlationId' => $correlationId,
+            'metadata' => [
+                'browser' => $this->getBrowserInfo(),
+                'os' => $this->getOSInfo(),
+                'location' => $metadata['location'] ?? 'unknown',
+                'details' => array_merge([
+                    'action' => $action,
+                    'sessionId' => session()->getId() ?? 'N/A',
+                    'userRole' => $metadata['userRole'] ?? 'unknown',
+                    'resource' => $metadata['resource'] ?? 'unknown',
+                    'changes' => $metadata['changes'] ?? []
+                ], $metadata['details'] ?? [])
+            ]
+        ];
 
         try {
             // Send to RabbitMQ with audit routing
-            $this->rabbitMQService->publishLog('info', $message, $service, $auditData, $correlationId);
+            $this->rabbitMQService->publishLog('info', $logData['description'], $service, $logData, $correlationId);
             
             // Also log locally
-            Log::info($message, array_merge($auditData, [
+            Log::info($logData['description'], [
                 'correlation_id' => $correlationId,
+                'action' => $action,
+                'user_id' => $logData['userId'],
                 'sent_to_rabbitmq' => true
-            ]));
+            ]);
 
         } catch (\Exception $e) {
             Log::error('Failed to send audit log to RabbitMQ: ' . $e->getMessage());
-            Log::info($message, array_merge($auditData, [
+            Log::info($logData['description'], [
                 'correlation_id' => $correlationId,
+                'action' => $action,
+                'user_id' => $logData['userId'],
                 'sent_to_rabbitmq' => false,
                 'fallback' => true
-            ]));
+            ]);
         }
 
         return $correlationId;
@@ -322,5 +370,78 @@ class LoggerService
         }
 
         return $results;
+    }
+
+    /**
+     * Get browser information from User-Agent
+     */
+    private function getBrowserInfo(): string
+    {
+        if (!request() || !request()->userAgent()) {
+            return 'unknown';
+        }
+
+        $userAgent = request()->userAgent();
+        
+        if (strpos($userAgent, 'Chrome') !== false) return 'Chrome';
+        if (strpos($userAgent, 'Firefox') !== false) return 'Firefox';
+        if (strpos($userAgent, 'Safari') !== false) return 'Safari';
+        if (strpos($userAgent, 'Edge') !== false) return 'Edge';
+        if (strpos($userAgent, 'Opera') !== false) return 'Opera';
+        
+        return 'Other';
+    }
+
+    /**
+     * Get OS information from User-Agent
+     */
+    private function getOSInfo(): string
+    {
+        if (!request() || !request()->userAgent()) {
+            return 'unknown';
+        }
+
+        $userAgent = request()->userAgent();
+        
+        if (strpos($userAgent, 'Windows') !== false) return 'Windows';
+        if (strpos($userAgent, 'Macintosh') !== false || strpos($userAgent, 'Mac OS') !== false) return 'macOS';
+        if (strpos($userAgent, 'Linux') !== false) return 'Linux';
+        if (strpos($userAgent, 'Android') !== false) return 'Android';
+        if (strpos($userAgent, 'iPhone') !== false || strpos($userAgent, 'iPad') !== false) return 'iOS';
+        
+        return 'Other';
+    }
+
+    /**
+     * Get request details
+     */
+    private function getRequestDetails(): array
+    {
+        if (!request()) {
+            return [];
+        }
+
+        return [
+            'url' => request()->fullUrl(),
+            'method' => request()->method(),
+            'contentType' => request()->header('Content-Type'),
+            'acceptLanguage' => request()->header('Accept-Language'),
+            'referrer' => request()->header('Referer'),
+            'isAjax' => request()->ajax(),
+            'isJson' => request()->isJson(),
+            'hasFiles' => $this->hasAnyFiles(request())
+        ];
+    }
+
+    /**
+     * Check if request has any files (safe version)
+     */
+    private function hasAnyFiles($request): bool
+    {
+        try {
+            return count($request->allFiles()) > 0;
+        } catch (\Exception $e) {
+            return false;
+        }
     }
 }

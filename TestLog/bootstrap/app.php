@@ -13,12 +13,15 @@ return Application::configure(basePath: dirname(__DIR__))
         apiPrefix: 'api',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        // API-only middleware configuration
+        // Apply logging middleware to ALL requests (web + api)
+        $middleware->append(\App\Http\Middleware\LogRequests::class);
+        
+        // API-specific middleware
         $middleware->api(prepend: [
-            \App\Http\Middleware\LogRequests::class,
+            // LogRequests is already applied globally above
         ]);
         
-        // Force JSON responses
+        // Force JSON responses for API
         $middleware->append(\App\Http\Middleware\ForceJsonResponse::class);
         
         // Remove web-specific middleware

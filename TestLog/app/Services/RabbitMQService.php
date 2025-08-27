@@ -8,6 +8,9 @@ use PhpAmqpLib\Channel\AMQPChannel;
 use Illuminate\Support\Facades\Log;
 use Exception;
 
+// Suppress PHP deprecation warnings from php-amqplib
+error_reporting(E_ALL & ~E_DEPRECATED);
+
 class RabbitMQService
 {
     private $connection;
@@ -96,6 +99,10 @@ class RabbitMQService
             $this->channel->queue_bind($this->queueName, $this->exchangeName, 'error.*');
             $this->channel->queue_bind($this->queueName, $this->exchangeName, 'audit.*');
             $this->channel->queue_bind($this->queueName, $this->exchangeName, 'request.*');
+            
+            // Bind for incoming/outgoing request patterns
+            $this->channel->queue_bind($this->queueName, $this->exchangeName, 'incoming_request.*');
+            $this->channel->queue_bind($this->queueName, $this->exchangeName, 'outgoing_response.*');
 
             Log::info('📨 RabbitMQ exchange and queue configured successfully');
 
@@ -177,13 +184,18 @@ class RabbitMQService
             ]);
 
             $messageBody = json_encode($logData, JSON_UNESCAPED_UNICODE);
-            $routingKey = "request.{$requestData['method']}";
+            
+            // Create routing key based on request type and method
+            $requestType = $requestData['type'] ?? 'request';
+            $method = strtolower($requestData['method'] ?? 'unknown');
+            $routingKey = "{$requestType}.{$method}";
 
             $msg = new AMQPMessage($messageBody, [
                 'delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT,
                 'timestamp' => time(),
                 'correlation_id' => $logData['correlationId'],
-                'content_type' => 'application/json'
+                'content_type' => 'application/json',
+                'content_encoding' => 'UTF-8'
             ]);
 
             $this->channel->basic_publish($msg, $this->exchangeName, $routingKey);
@@ -191,8 +203,9 @@ class RabbitMQService
             Log::debug("📤 Request log published to RabbitMQ", [
                 'routing_key' => $routingKey,
                 'correlation_id' => $logData['correlationId'],
-                'method' => $requestData['method'],
-                'url' => $requestData['url']
+                'method' => $requestData['method'] ?? 'unknown',
+                'url' => $requestData['url'] ?? 'unknown',
+                'type' => $requestType
             ]);
 
             return $logData['correlationId'];
