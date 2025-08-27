@@ -1,0 +1,14 @@
+{
+    "$schema": "https://json.schemastore.org/package.json",
+    "name": "testlog-api",
+    "description": "TestLog API - Lightweight logging service with RabbitMQ",
+    "version": "1.0.0",
+    "private": true,
+    "scripts": {
+        "serve": "php artisan serve",
+        "test": "php artisan test",
+        "format": "php artisan pint"
+    },
+    "keywords": ["api", "logging", "rabbitmq", "laravel"],
+    "license": "MIT"
+}
